@@ -1,0 +1,828 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FLASHCARDS MSB PREMIUM: Flashcards e Simulado Multi-Disciplina</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
+    
+    <style>
+        html { font-family: 'Inter', sans-serif; }
+        /* Estilos para o efeito 3D do Flashcard */
+        .perspective { perspective: 1000px; }
+        .transform-style-3d { transform-style: preserve-3d; }
+        .backface-hidden { backface-visibility: hidden; }
+        .transform-rotate-y-180 { transform: rotateY(180deg); }
+        .is-flipped { transform: rotateY(180deg); }
+        
+        /* Estilos para botões de destaque */
+        .primary-btn {
+            background: linear-gradient(to right, #1d4ed8, #2563eb);
+            transition: all 0.3s ease;
+        }
+        .primary-btn:hover {
+            box-shadow: 0 4px 15px rgba(29, 78, 216, 0.4);
+            transform: translateY(-1px);
+        }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen p-4">
+
+    <!-- Container Principal do Aplicativo -->
+    <div class="max-w-4xl mx-auto">
+        
+        <h1 class="text-4xl font-extrabold text-center text-blue-700 mt-4 mb-2">
+            FLASHCARDS MSB PREMIUM
+        </h1>
+        <p class="text-center text-sm text-gray-500 mb-6">Seu ambiente de estudo personalizado para concursos.</p>
+        
+        <!-- Controles de Modo e Status de Autenticação -->
+        <div class="flex flex-wrap justify-between items-center bg-white p-3 rounded-lg shadow-md mb-6">
+            <div class="flex space-x-2 md:space-x-4">
+                <button id="mode-study-btn" class="mode-btn px-4 py-2 text-sm md:text-base font-semibold rounded-lg bg-blue-600 text-white transition-colors">
+                    Estudo (Flashcards)
+                </button>
+                <button id="mode-creator-btn" class="mode-btn px-4 py-2 text-sm md:text-base font-semibold rounded-lg bg-gray-200 text-gray-700 hover:bg-gray-300 transition-colors">
+                    Criar Cards
+                </button>
+                <button id="mode-simulado-btn" class="mode-btn px-4 py-2 text-sm md:text-base font-semibold rounded-lg bg-gray-200 text-gray-700 hover:bg-gray-300 transition-colors">
+                    Simulado CEBRASPE
+                </button>
+            </div>
+            <p id="auth-status" class="text-xs text-gray-500 mt-2 md:mt-0">
+                Usuário: <span id="user-id-display" class="font-mono text-xs font-semibold text-blue-500">...</span>
+            </p>
+        </div>
+
+        <!-- Área de Conteúdo (Mutável por JS) -->
+        <div id="app-content">
+            <!-- O conteúdo de cada modo será injetado aqui -->
+        </div>
+
+    </div>
+
+    <!-- Módulo JavaScript (Incluindo Firebase e Lógica do App) -->
+    <script type="module">
+        // Importa módulos Firebase necessários
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, addDoc, onSnapshot, collection, query, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // ===================================================================
+        // 1. CONFIGURAÇÃO E AUTENTICAÇÃO FIREBASE (Obrigatório)
+        // ===================================================================
+
+        // Variáveis globais fornecidas pelo ambiente
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        // Inicializa o Firebase
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+        
+        setLogLevel('Debug'); // Para ver logs de debug no console
+
+        let userId = null;
+        let isAuthReady = false;
+        
+        // Função de Autenticação
+        async function authenticate() {
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Erro na autenticação Firebase:", error);
+            }
+        }
+
+        // Listener de Mudança de Estado de Autenticação
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                userId = user.uid;
+                document.getElementById('user-id-display').textContent = userId;
+                document.getElementById('auth-status').classList.add('text-green-600');
+                isAuthReady = true;
+                
+                // Dispara o carregamento dos dados e a renderização do modo inicial
+                loadUserFlashcards(); 
+                loadSimuladoHistory();
+                renderMode(currentMode);
+            } else {
+                if (!isAuthReady) {
+                    authenticate(); 
+                } else {
+                    document.getElementById('user-id-display').textContent = 'Anônimo (Erro)';
+                }
+            }
+        });
+
+        // Chama a autenticação inicial se não estiver pronta
+        if (!isAuthReady) {
+            authenticate();
+        }
+
+        // ===================================================================
+        // 2. DADOS E ESTADO DO APLICATIVO
+        // ===================================================================
+        
+        let flashcardData = []; // Cards carregados do Firestore
+        let currentCardIndex = 0;
+        let currentMode = 'study'; // 'study', 'creator', 'simulado'
+        
+        // --- Estado do Simulado ---
+        let selectedDiscipline = null;
+        let simuladoAnswers = {}; // { questionId: 'C' | 'E' }
+        let simuladoIndex = 0;
+        let simuladoHistory = {}; // { DisciplineName: [{ score, date, ... }] }
+
+        // --- DADOS MESTRES DO SIMULADO (CONTEÚDO DO PRODUTO) ---
+        const DISCIPLINES = [
+            "Português",
+            "Raciocínio Lógico e Matemática",
+            "Direito Administrativo",
+            "Direito Constitucional",
+            "Informática",
+            "Conhecimento Específico"
+        ];
+        
+        // Função para gerar 120 questões mock para cada disciplina
+        function generateMockQuestions(discipline, count = 120) {
+            const questions = [];
+            for (let i = 1; i <= count; i++) {
+                questions.push({
+                    id: `${discipline}-${i}`,
+                    text: `[${discipline}] Questão ${i}/${count}: Esta é uma assertiva de ${discipline} que deve ser julgada como Certo ou Errado (Conteúdo Fictício de Exemplo).`,
+                    answer: i % 2 === 0 ? 'C' : 'E'
+                });
+            }
+            return questions;
+        }
+
+        const SIMULADO_MASTER_DATA = {
+            "Português": generateMockQuestions("Português"),
+            "Raciocínio Lógico e Matemática": generateMockQuestions("Raciocínio Lógico e Matemática"),
+            "Direito Administrativo": generateMockQuestions("Direito Administrativo"),
+            "Direito Constitucional": generateMockQuestions("Direito Constitucional"),
+            "Informática": generateMockQuestions("Informática"),
+            "Conhecimento Específico": generateMockQuestions("Conhecimento Específico"),
+        };
+        
+        // ===================================================================
+        // 3. FUNÇÕES FIREBASE (SALVAR E CARREGAR)
+        // ===================================================================
+
+        // Obtém o caminho da coleção de flashcards do usuário
+        function getUserFlashcardsCollection() {
+            if (!userId) return null;
+            // Caminho privado: /artifacts/{appId}/users/{userId}/flashcards
+            const path = `artifacts/${appId}/users/${userId}/flashcards`;
+            return collection(db, path);
+        }
+
+        // Obtém o caminho da coleção de resultados de simulados
+        function getSimuladoResultsCollection() {
+            if (!userId) return null;
+            // Caminho privado: /artifacts/{appId}/users/{userId}/simulado_results
+            const path = `artifacts/${appId}/users/${userId}/simulado_results`;
+            return collection(db, path);
+        }
+
+        // Carrega Flashcards do Firestore em tempo real
+        function loadUserFlashcards() {
+            const collectionRef = getUserFlashcardsCollection();
+            if (!collectionRef) return;
+
+            onSnapshot(collectionRef, (snapshot) => {
+                flashcardData = [];
+                snapshot.forEach((doc) => {
+                    const data = doc.data();
+                    flashcardData.push({ id: doc.id, front: data.front, back: data.back });
+                });
+                
+                currentCardIndex = 0;
+                if (currentMode === 'study') {
+                    renderStudyMode();
+                }
+            }, (error) => {
+                console.error("Erro ao carregar flashcards em tempo real:", error);
+            });
+        }
+
+        // Salva um novo Flashcard no Firestore
+        async function saveFlashcard(front, back) {
+            const collectionRef = getUserFlashcardsCollection();
+            if (!collectionRef) return;
+
+            try {
+                if (!front.trim() || !back.trim()) {
+                    displayMessage("Erro", "A Pergunta e a Resposta não podem estar vazias.", 'error');
+                    return;
+                }
+                
+                await addDoc(collectionRef, {
+                    front: front,
+                    back: back,
+                    createdAt: new Date().toISOString()
+                });
+
+                displayMessage("Sucesso", "Flashcard salvo com sucesso!", 'success');
+                
+            } catch (error) {
+                console.error("Erro ao adicionar documento:", error);
+                displayMessage("Erro", "Falha ao salvar o card no banco de dados.", 'error');
+            }
+        }
+        
+        // Carrega o Histórico de Simulado
+        function loadSimuladoHistory() {
+            const collectionRef = getSimuladoResultsCollection();
+            if (!collectionRef) return;
+
+            onSnapshot(collectionRef, (snapshot) => {
+                simuladoHistory = {}; // Limpa o histórico
+                
+                snapshot.forEach((doc) => {
+                    const data = doc.data();
+                    const discipline = data.discipline;
+                    
+                    if (!simuladoHistory[discipline]) {
+                        simuladoHistory[discipline] = [];
+                    }
+                    simuladoHistory[discipline].push({
+                        id: doc.id,
+                        score: data.score,
+                        correct: data.correct,
+                        incorrect: data.incorrect,
+                        unanswered: data.unanswered,
+                        percentageR: data.percentageR || 'N/A',
+                        learningPhase: data.learningPhase || 'N/A',
+                        date: data.date.toDate ? data.date.toDate() : new Date(data.date) 
+                    });
+                });
+                
+                // Ordena os resultados por data (o mais novo primeiro)
+                for (const discipline in simuladoHistory) {
+                    simuladoHistory[discipline].sort((a, b) => b.date - a.date);
+                }
+                
+                // Se estiver no modo simulado, atualiza a tela de seleção
+                if (currentMode === 'simulado') {
+                    renderSimuladoMode();
+                }
+            }, (error) => {
+                console.error("Erro ao carregar histórico de simulados:", error);
+            });
+        }
+        
+        // Salva o Resultado do Simulado
+        async function saveSimuladoResult(discipline, correct, incorrect, unanswered, score, percentageR, learningPhase) {
+            const collectionRef = getSimuladoResultsCollection();
+            if (!collectionRef) return;
+
+            try {
+                await addDoc(collectionRef, {
+                    discipline: discipline,
+                    correct: correct,
+                    incorrect: incorrect,
+                    unanswered: unanswered,
+                    score: score,
+                    percentageR: percentageR,
+                    learningPhase: learningPhase,
+                    date: new Date()
+                });
+
+                displayMessage("Resultado Salvo", `Seu desempenho em ${discipline} foi registrado!`, 'success');
+            } catch (error) {
+                console.error("Erro ao salvar resultado do simulado:", error);
+                displayMessage("Erro", "Falha ao salvar o resultado do simulado.", 'error');
+            }
+        }
+
+
+        // ===================================================================
+        // 4. LÓGICA DE RENDERIZAÇÃO E UI
+        // ===================================================================
+
+        // Função utilitária para exibir mensagens (substitui alert/confirm)
+        function displayMessage(title, message, type) {
+            let bgColor = type === 'success' ? 'bg-green-100 border-green-400 text-green-700' : 'bg-red-100 border-red-400 text-red-700';
+            
+            const msgBox = document.createElement('div');
+            msgBox.className = `p-4 mb-4 rounded-lg border-l-4 ${bgColor} shadow-md fixed top-4 right-4 z-50`;
+            msgBox.innerHTML = `<p class="font-bold">${title}</p><p class="text-sm">${message}</p>`;
+
+            document.body.appendChild(msgBox); // Adiciona ao body para ficar fixo
+
+            setTimeout(() => msgBox.remove(), 4000);
+        }
+
+        // --- Renderização de Modos ---
+        
+        function renderMode(mode) {
+            currentMode = mode;
+            const contentArea = document.getElementById('app-content');
+            
+            // Atualiza botões
+            document.querySelectorAll('.mode-btn').forEach(btn => {
+                btn.classList.remove('bg-blue-600', 'text-white');
+                btn.classList.add('bg-gray-200', 'text-gray-700');
+            });
+            document.getElementById(`mode-${mode}-btn`).classList.remove('bg-gray-200', 'text-gray-700');
+            document.getElementById(`mode-${mode}-btn`).classList.add('bg-blue-600', 'text-white');
+
+
+            if (!isAuthReady) {
+                contentArea.innerHTML = `<div class="p-6 bg-yellow-100 text-yellow-800 rounded-lg text-center">Carregando autenticação... Aguarde um momento.</div>`;
+                return;
+            }
+
+            // Renderiza o conteúdo específico do modo
+            if (mode === 'study') {
+                renderStudyMode();
+            } else if (mode === 'creator') {
+                renderCreatorMode();
+            } else if (mode === 'simulado') {
+                // Se uma disciplina estiver selecionada, inicia o simulado, senão mostra a seleção.
+                if (selectedDiscipline) {
+                    startSimulado(selectedDiscipline);
+                } else {
+                    renderDisciplineSelection();
+                }
+            }
+        }
+        
+        // ===================================================================
+        // 5. MODO ESTUDO (FLASHCARDS)
+        // ===================================================================
+
+        function renderStudyMode() {
+            const contentArea = document.getElementById('app-content');
+            
+            if (flashcardData.length === 0) {
+                 contentArea.innerHTML = `
+                    <div class="p-8 bg-yellow-100 text-yellow-800 rounded-lg text-center shadow-md">
+                        <p class="font-bold text-xl mb-3">Nenhum Flashcard Personalizado Encontrado!</p>
+                        <p>Acesse o modo "Criar Cards" para adicionar seu material de estudo.</p>
+                    </div>
+                `;
+                return;
+            }
+            
+            contentArea.innerHTML = `
+                <p class="text-center text-gray-600 mb-6">Clique no card para virar e ver a resposta dos seus flashcards personalizados.</p>
+                <div class="perspective w-full h-64 md:h-72">
+                    <div id="flashcard-study" class="relative w-full h-full shadow-xl rounded-lg cursor-pointer transition-transform duration-700 transform-style-3d">
+                        
+                        <!-- Frente do Card -->
+                        <div id="card-front" class="absolute w-full h-full bg-white rounded-lg p-6 flex flex-col items-center justify-center text-center backface-hidden">
+                            <span class="text-xs font-semibold text-blue-500 mb-2">PERGUNTA</span>
+                            <p id="card-front-text" class="text-xl font-semibold text-gray-800"></p>
+                        </div>
+                        
+                        <!-- Verso do Card -->
+                        <div id="card-back" class="absolute w-full h-full bg-blue-600 text-white rounded-lg p-6 flex flex-col items-center justify-center text-center backface-hidden transform-rotate-y-180">
+                            <span class="text-xs font-semibold text-blue-200 mb-2">RESPOSTA</span>
+                            <p id="card-back-text" class="text-lg font-medium"></p>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="flex justify-between mt-8">
+                    <button id="prev-btn" class="py-3 px-6 bg-white border border-gray-300 text-gray-700 font-semibold rounded-lg shadow-md hover:bg-gray-50 transition-colors">
+                        &larr; Anterior
+                    </button>
+                    <button id="next-btn" class="py-3 px-6 bg-blue-600 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 transition-colors">
+                        Próximo &rarr;
+                    </button>
+                </div>
+                <div id="card-counter" class="text-center text-gray-500 text-sm mt-4"></div>
+            `;
+            
+            const flashcardEl = document.getElementById('flashcard-study');
+            if (flashcardEl) {
+                flashcardEl.addEventListener('click', () => flashcardEl.classList.toggle('is-flipped'));
+                document.getElementById('next-btn').addEventListener('click', nextCard);
+                document.getElementById('prev-btn').addEventListener('click', prevCard);
+                showCard(currentCardIndex);
+            }
+        }
+        
+        function showCard(index) {
+            if (flashcardData.length === 0) return;
+            
+            const cardFrontText = document.getElementById('card-front-text');
+            const cardBackText = document.getElementById('card-back-text');
+            const cardCounter = document.getElementById('card-counter');
+            const flashcardEl = document.getElementById('flashcard-study');
+
+            if (cardFrontText && cardBackText && cardCounter && flashcardEl) {
+                cardFrontText.textContent = flashcardData[index].front;
+                cardBackText.textContent = flashcardData[index].back;
+                cardCounter.textContent = `${index + 1} / ${flashcardData.length}`;
+                flashcardEl.classList.remove('is-flipped');
+            }
+        }
+
+        function nextCard() {
+            if (flashcardData.length === 0) return;
+            currentCardIndex = (currentCardIndex + 1) % flashcardData.length;
+            showCard(currentCardIndex);
+        }
+
+        function prevCard() {
+            if (flashcardData.length === 0) return;
+            currentCardIndex = (currentCardIndex - 1 + flashcardData.length) % flashcardData.length;
+            showCard(currentCardIndex);
+        }
+
+        // ===================================================================
+        // 6. MODO CRIADOR
+        // ===================================================================
+
+        function renderCreatorMode() {
+            const contentArea = document.getElementById('app-content');
+            
+            contentArea.innerHTML = `
+                <div class="bg-white p-6 rounded-lg shadow-md">
+                    <h2 class="text-2xl font-bold text-gray-800 mb-4">Crie Seu Próprio Flashcard</h2>
+                    <p class="text-gray-600 mb-6">Seu conteúdo será salvo automaticamente em seu perfil para estudo individual.</p>
+
+                    <form id="creator-form">
+                        <div class="mb-4">
+                            <label for="card-front-input" class="block text-sm font-medium text-gray-700 mb-1">Frente (Pergunta/Conceito)</label>
+                            <textarea id="card-front-input" rows="3" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition-shadow" placeholder="Ex: Qual o prazo prescricional para a Ação de Improbidade?"></textarea>
+                        </div>
+                        <div class="mb-6">
+                            <label for="card-back-input" class="block text-sm font-medium text-gray-700 mb-1">Verso (Resposta/Conteúdo)</label>
+                            <textarea id="card-back-input" rows="5" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition-shadow" placeholder="Ex: 5 anos, contados do término do mandato, para agentes políticos..."></textarea>
+                        </div>
+                        
+                        <button type="submit" id="save-card-btn" class="w-full py-3 text-white font-bold rounded-lg uppercase tracking-wider shadow-lg primary-btn">
+                            Salvar Card & Adicionar ao Estudo
+                        </button>
+                    </form>
+                </div>
+            `;
+            
+            document.getElementById('creator-form').addEventListener('submit', function(e) {
+                e.preventDefault();
+                const front = document.getElementById('card-front-input').value;
+                const back = document.getElementById('card-back-input').value;
+                
+                saveFlashcard(front, back);
+                
+                document.getElementById('card-front-input').value = '';
+                document.getElementById('card-back-input').value = '';
+            });
+        }
+        
+        // ===================================================================
+        // 7. MODO SIMULADO CEBRASPE (MULTI-DISCIPLINA)
+        // ===================================================================
+        
+        // Função para determinar a fase de aprendizado baseada no percentual R
+        function getLearningPhase(percentageR) {
+            const R = parseFloat(percentageR);
+            if (R >= 80) {
+                return { name: "FASE 3", description: "Avançado", color: "green" }; 
+            } else if (R >= 60) {
+                return { name: "FASE 2", description: "Intermediário", color: "yellow" }; 
+            } else if (R >= 10) {
+                return { name: "FASE 1", description: "Inicial", color: "orange" }; 
+            } else {
+                return { name: "Crítico", description: "Revisão Imediata", color: "red" }; 
+            }
+        }
+
+
+        // --- 7.1. Seleção de Disciplina e Histórico ---
+        
+        function renderDisciplineSelection() {
+            const contentArea = document.getElementById('app-content');
+            selectedDiscipline = null;
+            
+            let disciplineButtons = DISCIPLINES.map(d => {
+                const history = simuladoHistory[d] || [];
+                const lastResult = history[0];
+                const lastScore = lastResult ? lastResult.score : 'N/A';
+                const lastPhase = lastResult ? lastResult.learningPhase : 'N/A';
+                const attemptCount = history.length;
+                
+                return `
+                    <button data-discipline="${d}" class="discipline-select-btn w-full text-left p-4 bg-white rounded-xl shadow-md hover:shadow-lg transition-shadow border-l-4 border-blue-500">
+                        <p class="text-xl font-bold text-gray-800">${d}</p>
+                        <div class="flex justify-between text-sm text-gray-600 mt-2">
+                            <span>Última Nota CEBRASPE: <span class="font-semibold text-blue-600">${lastScore}</span></span>
+                            <span>Última Fase: <span class="font-semibold text-yellow-600">${lastPhase}</span></span>
+                            <span>Tentativas: <span class="font-semibold">${attemptCount}</span></span>
+                        </div>
+                    </button>
+                `;
+            }).join('');
+
+            contentArea.innerHTML = `
+                <div class="bg-white p-6 rounded-lg shadow-md mb-6">
+                    <h2 class="text-2xl font-bold text-gray-800 mb-4">Escolha a Disciplina para o Simulado (120 Questões)</h2>
+                    <p class="text-gray-600 mb-6">O resultado será salvo no seu histórico, incluindo o cálculo da fase de aprendizado.</p>
+
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        ${disciplineButtons}
+                    </div>
+                </div>
+            `;
+            
+            document.querySelectorAll('.discipline-select-btn').forEach(btn => {
+                btn.addEventListener('click', function() {
+                    selectedDiscipline = this.getAttribute('data-discipline');
+                    startSimulado(selectedDiscipline);
+                });
+            });
+        }
+
+        // --- 7.2. Início do Simulado ---
+
+        function startSimulado(discipline) {
+            selectedDiscipline = discipline;
+            simuladoAnswers = {};
+            simuladoIndex = 0;
+            renderQuestion();
+        }
+
+        // --- 7.3. Renderização da Questão ---
+        
+        function renderQuestion() {
+            const contentArea = document.getElementById('app-content');
+            const questions = SIMULADO_MASTER_DATA[selectedDiscipline];
+
+            if (simuladoIndex >= questions.length) {
+                showSimuladoResults();
+                return;
+            }
+            
+            const currentQuestion = questions[simuladoIndex];
+            const answeredCount = Object.keys(simuladoAnswers).length;
+            
+            // Verifica se o usuário já respondeu (para manter a resposta no retorno)
+            const userAnswer = simuladoAnswers[currentQuestion.id];
+            
+            contentArea.innerHTML = `
+                <div class="bg-white p-6 rounded-lg shadow-md mb-6">
+                    <h2 class="text-xl font-bold text-gray-800 mb-2">Simulado: ${selectedDiscipline}</h2>
+                    <p class="text-sm text-gray-500 mb-4">Questão ${simuladoIndex + 1} de ${questions.length}</p>
+                    
+                    <div class="flex justify-between text-sm text-gray-500 mb-4 pb-2 border-b">
+                        <span>Progresso: <span class="font-semibold text-blue-600">${answeredCount}</span> respondidas</span>
+                        <button id="finish-early-btn" class="text-xs text-red-500 hover:text-red-700 font-semibold">Finalizar e Ver Resultado</button>
+                    </div>
+
+                    <div class="bg-gray-50 p-4 rounded-lg border border-gray-200">
+                        <p class="text-lg text-gray-700 font-medium">${currentQuestion.text}</p>
+                    </div>
+
+                    <div class="flex justify-center space-x-6 mt-8">
+                        <button id="answer-certo-btn" data-answer="C" class="answer-btn w-32 py-3 text-lg font-bold rounded-lg shadow-lg transition-all transform hover:scale-105 
+                            ${userAnswer === 'C' ? 'bg-green-600 text-white shadow-xl' : 'bg-green-500 text-white hover:bg-green-600'}">
+                            CERTO
+                        </button>
+                        <button id="answer-errado-btn" data-answer="E" class="answer-btn w-32 py-3 text-lg font-bold rounded-lg shadow-lg transition-all transform hover:scale-105 
+                            ${userAnswer === 'E' ? 'bg-red-600 text-white shadow-xl' : 'bg-red-500 text-white hover:bg-red-600'}">
+                            ERRADO
+                        </button>
+                    </div>
+                    
+                    <div class="flex justify-between mt-6">
+                        <button id="prev-question-btn" class="py-2 px-4 bg-gray-200 text-gray-700 font-semibold rounded-lg hover:bg-gray-300 transition-colors ${simuladoIndex === 0 ? 'opacity-50 cursor-not-allowed' : ''}">
+                            &larr; Anterior
+                        </button>
+                        <button id="next-question-btn" class="py-2 px-4 bg-blue-500 text-white font-semibold rounded-lg hover:bg-blue-600 transition-colors">
+                            Próxima &rarr;
+                        </button>
+                    </div>
+                </div>
+            `;
+            
+            document.getElementById('answer-certo-btn').addEventListener('click', () => submitAnswer('C'));
+            document.getElementById('answer-errado-btn').addEventListener('click', () => submitAnswer('E'));
+            document.getElementById('finish-early-btn').addEventListener('click', showSimuladoResults);
+            
+            // Tratamento de navegação
+            const prevBtn = document.getElementById('prev-question-btn');
+            if (simuladoIndex > 0) {
+                prevBtn.addEventListener('click', prevQuestion);
+            } else {
+                prevBtn.disabled = true;
+            }
+            
+            document.getElementById('next-question-btn').addEventListener('click', nextQuestion);
+        }
+
+        function submitAnswer(answer) {
+            const currentQuestion = SIMULADO_MASTER_DATA[selectedDiscipline][simuladoIndex];
+            simuladoAnswers[currentQuestion.id] = answer;
+            
+            // Tenta avançar após responder, mas verifica se é a última
+            const questions = SIMULADO_MASTER_DATA[selectedDiscipline];
+            if (simuladoIndex < questions.length - 1) {
+                nextQuestion(); 
+            } else {
+                // Se for a última, a resposta é registrada, mas o usuário deve clicar em "Finalizar" ou "Próxima"
+                renderQuestion(); // Apenas atualiza o estado visual da última questão
+            }
+        }
+        
+        function nextQuestion() {
+            const questions = SIMULADO_MASTER_DATA[selectedDiscipline];
+            if (simuladoIndex < questions.length - 1) {
+                simuladoIndex++;
+                renderQuestion();
+            } else if (simuladoIndex === questions.length - 1) {
+                // Se for a última questão e ele clicou em próxima, finaliza
+                showSimuladoResults(); 
+            }
+        }
+
+        function prevQuestion() {
+            if (simuladoIndex > 0) {
+                simuladoIndex--;
+                renderQuestion();
+            }
+        }
+
+        // --- 7.4. Exibição de Resultados ---
+
+        function showSimuladoResults() {
+            const contentArea = document.getElementById('app-content');
+            const questions = SIMULADO_MASTER_DATA[selectedDiscipline];
+            
+            let correctCount = 0;
+            let incorrectCount = 0;
+            let unansweredCount = 0;
+            
+            questions.forEach(q => {
+                const userAnswer = simuladoAnswers[q.id];
+                if (!userAnswer) {
+                    unansweredCount++;
+                } else if (userAnswer === q.answer) {
+                    correctCount++;
+                } else {
+                    incorrectCount++;
+                }
+            });
+
+            const totalQuestions = questions.length;
+            
+            // Cálculo do Aproveitamento R
+            const percentageR = (correctCount / totalQuestions) * 100;
+            const learningPhase = getLearningPhase(percentageR.toFixed(2)); // Objeto {name, description, color}
+
+            // Cálculo CEBRASPE (1 certa anula 1 errada)
+            const finalScore = correctCount - incorrectCount;
+            
+            // Salva o resultado no Firestore
+            saveSimuladoResult(
+                selectedDiscipline, 
+                correctCount, 
+                incorrectCount, 
+                unansweredCount, 
+                finalScore,
+                percentageR.toFixed(2), // Salva R com duas casas decimais
+                learningPhase.name
+            );
+            
+            // --- Renderização do Painel ---
+            
+            let phaseColorClass;
+            if (learningPhase.color === 'green') phaseColorClass = 'bg-green-100 text-green-700 border-green-400';
+            else if (learningPhase.color === 'yellow') phaseColorClass = 'bg-yellow-100 text-yellow-700 border-yellow-400';
+            else if (learningPhase.color === 'orange') phaseColorClass = 'bg-orange-100 text-orange-700 border-orange-400';
+            else phaseColorClass = 'bg-red-100 text-red-700 border-red-400';
+
+            contentArea.innerHTML = `
+                <div id="simulado-results" class="bg-white p-6 rounded-lg shadow-2xl text-center">
+                    <h2 class="text-3xl font-extrabold text-blue-700 mb-2">Resultado em ${selectedDiscipline}</h2>
+                    <p class="text-gray-600 mb-6">Pontuação com 120 questões estilo Cebraspe.</p>
+
+                    <!-- Bloco de Fase de Aprendizado em Destaque -->
+                    <div class="p-4 rounded-xl border-l-8 ${phaseColorClass} mb-8">
+                        <p class="text-xl font-extrabold">${learningPhase.name}: ${learningPhase.description}</p>
+                        <p class="text-sm font-semibold mt-1">Seu Aproveitamento (R) foi de <span class="text-lg font-extrabold">${percentageR.toFixed(2)}%</span>.</p>
+                    </div>
+
+                    <div class="grid grid-cols-2 md:grid-cols-5 gap-4 mb-8">
+                        <div class="bg-gray-100 p-4 rounded-xl shadow-inner border">
+                            <p class="text-xs text-gray-500 font-medium">Corretas</p>
+                            <p class="text-3xl font-bold text-green-600">${correctCount}</p>
+                        </div>
+                        <div class="bg-gray-100 p-4 rounded-xl shadow-inner border">
+                            <p class="text-xs text-gray-500 font-medium">Erradas</p>
+                            <p class="text-3xl font-bold text-red-600">${incorrectCount}</p>
+                        </div>
+                         <div class="bg-gray-100 p-4 rounded-xl shadow-inner border">
+                            <p class="text-xs text-gray-500 font-medium">Não Respondidas</p>
+                            <p class="text-3xl font-bold text-yellow-600">${unansweredCount}</p>
+                        </div>
+                        <div class="bg-gray-100 p-4 rounded-xl shadow-inner border">
+                            <p class="text-xs text-gray-500 font-medium">Aproveitamento (R)</p>
+                            <p class="text-3xl font-bold text-blue-600">${percentageR.toFixed(2)}%</p>
+                        </div>
+                        <div class="bg-blue-500 p-4 rounded-xl shadow-inner border border-blue-600 text-white">
+                            <p class="text-xs font-medium">Nota CEBRASPE (C - E)</p>
+                            <p class="text-3xl font-extrabold">${finalScore}</p>
+                        </div>
+                    </div>
+                    
+                    <button id="restart-simulado-btn" class="mt-4 py-3 px-8 bg-blue-600 text-white font-semibold rounded-lg hover:bg-blue-700 transition-colors primary-btn">
+                        Refazer Simulado (${selectedDiscipline})
+                    </button>
+                    <button id="back-to-disciplines-btn" class="mt-4 py-3 px-8 ml-4 bg-gray-300 text-gray-700 font-semibold rounded-lg hover:bg-gray-400 transition-colors">
+                        Voltar para Disciplinas
+                    </button>
+                    
+                    ${renderHistoryTable(selectedDiscipline)}
+                </div>
+            `;
+            
+            document.getElementById('restart-simulado-btn').addEventListener('click', () => {
+                startSimulado(selectedDiscipline);
+            });
+            document.getElementById('back-to-disciplines-btn').addEventListener('click', renderDisciplineSelection);
+        }
+        
+        // --- 7.5. Renderização do Histórico ---
+
+        function renderHistoryTable(discipline) {
+            const history = simuladoHistory[discipline] || [];
+            if (history.length === 0) return '';
+            
+            let rows = history.map((attempt, index) => {
+                const dateString = attempt.date.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' }) + ' ' + attempt.date.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+                
+                // Define a cor da Fase para o histórico
+                const phaseDetails = getLearningPhase(attempt.percentageR);
+                let phaseTextColor;
+                if (phaseDetails.color === 'green') phaseTextColor = 'text-green-700';
+                else if (phaseDetails.color === 'yellow') phaseTextColor = 'text-yellow-700';
+                else if (phaseDetails.color === 'orange') phaseTextColor = 'text-orange-700';
+                else phaseTextColor = 'text-red-700';
+                
+                return `
+                    <tr class="${index % 2 === 0 ? 'bg-gray-50' : 'bg-white'}">
+                        <td class="px-6 py-3 text-sm font-medium text-gray-900">${dateString}</td>
+                        <td class="px-6 py-3 text-sm text-green-600 font-bold">${attempt.correct}</td>
+                        <td class="px-6 py-3 text-sm text-red-600 font-bold">${attempt.incorrect}</td>
+                        <td class="px-6 py-3 text-sm font-medium text-blue-700">${attempt.percentageR}%</td>
+                        <td class="px-6 py-3 text-sm font-extrabold ${phaseTextColor}">${attempt.learningPhase}</td>
+                        <td class="px-6 py-3 text-sm font-extrabold ${attempt.score >= 0 ? 'text-blue-700' : 'text-red-700'}">${attempt.score}</td>
+                    </tr>
+                `;
+            }).join('');
+            
+            return `
+                <div class="mt-10 pt-4 border-t border-gray-200">
+                    <h3 class="text-xl font-bold text-gray-800 mb-4">Histórico de Desempenho em ${discipline}</h3>
+                    <div class="overflow-x-auto shadow ring-1 ring-black ring-opacity-5 rounded-lg">
+                        <table class="min-w-full divide-y divide-gray-300">
+                            <thead class="bg-gray-200">
+                                <tr>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Data</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Certas</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Erradas</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Aprov. (R)</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Fase</th>
+                                    <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Nota CEBRASPE</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-gray-200">
+                                ${rows}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+        }
+
+        // ===================================================================
+        // 8. INICIALIZAÇÃO
+        // ===================================================================
+
+        // Inicializa o modo de estudo e listeners de mudança de modo
+        document.getElementById('mode-study-btn').addEventListener('click', () => renderMode('study'));
+        document.getElementById('mode-creator-btn').addEventListener('click', () => renderMode('creator'));
+        document.getElementById('mode-simulado-btn').addEventListener('click', () => renderMode('simulado'));
+        
+        // Se a autenticação estiver pronta, carrega o modo inicial. 
+        if (isAuthReady) {
+            renderMode('study');
+        }
+
+    </script>
+</body>
+</html>
